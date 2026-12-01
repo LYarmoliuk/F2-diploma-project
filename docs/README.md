@@ -9,9 +9,9 @@
 | Файл | Зміст | Статус |
 |---|---|---|
 | [0_intro.md](0_intro.md) | Вступ, науковий апарат | ✅ Готово |
-| [1_analysis.md](1_analysis.md) | Розділ 1. Аналіз аналогів та вимоги | 🔄 У процесі |
+| [1_analysis.md](1_analysis.md) | Розділ 1. Аналіз аналогів та вимоги | ✅ Готово |
 | [srs.md](srs.md) | Специфікація вимог до ПЗ (SRS, ISO/IEC/IEEE 29148) | ✅ v1.0 |
-| [2_design.md](2_design.md) | Розділ 2. C4 (Context, Container, Component), ADR, трасування; UML і схема даних — заплановано | 🔄 У процесі |
+| [2_design.md](2_design.md) | Розділ 2. C4 (Context, Container, Component), ADR, трасування; UML і схема даних — заплановано | ✅ Готово |
 | [adr/](adr/) | Architecture Decision Records | 🔄 ADR-001 Approved |
 | [3_implementation.md](3_implementation.md) | Розділ 3. Інтерфейс, тестування, розгортання | ⬜ Не розпочато |
 | [4_conclusions.md](4_conclusions.md) | Висновки | ⬜ Не розпочато |
