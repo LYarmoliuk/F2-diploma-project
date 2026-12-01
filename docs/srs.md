@@ -202,3 +202,118 @@ flowchart LR
 | SRS-NFR-SEC-02 | NFR-S2 | SRS-NFR-INF-02 | NFR-R4 |
 | SRS-NFR-SEC-03 | NFR-S3 | SRS-NFR-QUAL-01 | NFR-R5 |
 | SRS-NFR-SEC-04 | NFR-S4 | SRS-NFR-LLM-01 / -02 | NFR-R6 / NFR-R7 |
+
+
+## v1.1 (патч P4)
+
+**P1. ERD і специфікація.** Рядки коду Mermaid: `citext email UK "max 320 chars"` → `citext email UK "max 254 chars"`; `timestamptz issued_at` → `timestamptz issued_at "DEFAULT now()"`. У таблицях: `users.email` — CHECK `char_length(email) <= 254`; `refresh_tokens.issued_at` — NOT NULL, DEFAULT now(). Оцінку обсягу `llm_calls` уточнити: до 6 записів на хід (3 транспортні спроби × 2 спроби за схемою).
+
+**P2. `openapi.yaml` v1.0.**
+
+- `info.version: 1.0.0`.
+- Додати до `components.responses`:
+
+```yaml
+    Forbidden:
+      description: Відсутня чинна згода на передачу даних провайдеру LLM (code = consent_required)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+```
+
+- У `submitTurn` після `'401'` додати рядок `'403': { $ref: '#/components/responses/Forbidden' }`.
+- У схемах `Session.scenario_version` і `ScenarioSummary.version` додати `maximum: 32767`.
+- У `SessionDetail.turns` додати `description: Лише ходи зі статусом DONE`; той самий опис — для `UserExport.sessions`.
+- У `RegisterRequest.llm_data_consent` доповнити опис: «створює запис consents; відкликання згоди — видалення акаунта».
+
+**P3. Алгоритми.**
+
+*Алгоритм 1.* (а) Крок 8: виклик `ObtainReply(P, Sc, U, SID, TID)`. (б) Між кроками 5 і 6 додати: `g := EXISTS(Consents[c] : c.user_id = U.id AND c.consent_type = 'LLM_PROVIDER_TRANSFER' AND c.withdrawn_at = NULL)`; рішення `g = FALSE` → 403 `consent_required`. (в) У кроці 13 `Sessions[SID]` доповнити: `last_activity_at := NOW()`; `completed_at := NOW()`, якщо `S' = 'COMPLETED'`. (г) Замінити `Usage[…].in + Usage[…].out` на `Usage[U.id, Dutc].input_tokens + Usage[U.id, Dutc].output_tokens`.
+
+Зміни коду Mermaid (алгоритм 1):
+
+```mermaid
+graph TD
+    D7 -->|Ні| A5a["g := EXISTS(Consents[c] : c.user_id = U.id AND c.consent_type = 'LLM_PROVIDER_TRANSFER' AND c.withdrawn_at = NULL)"]
+    A5a --> D7a{"g = FALSE"}
+    D7a -->|Так| E403(["Кінець: 403 consent_required"])
+    D7a -->|Ні| A6["Q := Usage[U.id, Dutc].input_tokens + Usage[U.id, Dutc].output_tokens"]
+```
+
+Рядок `D7 -->|Ні| A6[…]` у початковому коді видалити, а в блоці `A19` замінити фрагмент `end_reason := r, version := S.version + 1` на `end_reason := r, last_activity_at := NOW(), completed_at := NOW() IF S' = 'COMPLETED', version := S.version + 1`. Блок `SUB` змінити на `R, F := ObtainReply(P, Sc, U, SID, TID) — Алгоритм 2`.
+
+*Алгоритм 2.* Вхід: `P, Sc, U, SID, TID`. Запис `llm_calls` виконується після оцінки результату: для `Resp.status ≠ OK` — `LogCall(SID, TID, 'TURN', a, Resp.status)`; для `Resp.status = OK` — після `v := Valid(R)`: `LogCall(SID, TID, 'TURN', a, IF v = TRUE THEN 'OK' ELSE 'INVALID_OUTPUT')`. Облік токенів (`Usage`) виконується одразу після виклику.
+
+Зміни коду Mermaid (алгоритм 2):
+
+```mermaid
+graph TD
+    B1[/"Ввід: P, Sc, U, SID, TID"/]
+    B4["Resp := Call(P, W); Usage[U.id, Dutc].input_tokens := Usage[U.id, Dutc].input_tokens + Resp.in; Usage[U.id, Dutc].output_tokens := Usage[U.id, Dutc].output_tokens + Resp.out"]
+    D2 -->|Ні| B4a["LogCall(SID, TID, 'TURN', a, Resp.status)"]
+    B4a --> D5
+    B5["R := Parse(Resp); v := Valid(R); LogCall(SID, TID, 'TURN', a, IF v = TRUE THEN 'OK' ELSE 'INVALID_OUTPUT')"]
+    D3{"v = TRUE"}
+```
+
+У початковому коді рядок `D2 -->|Ні| D5{…}` замінити на `D2 -->|Ні| B4a` та визначити `D5{"Retriable(Resp) AND a < K"}` без змін.
+
+*Алгоритм 3.* У кроці 6 `RefreshTokens[id']` доповнити `issued_at := NOW()`; у блоці `C5` додати цей фрагмент.
+
+*Службові задачі (розділ 2.6.4 у `2_design.md`).*
+
+**SweepInactive** (періодична задача arq, період 30 с):
+
+1. `Z := {S : S.state = 'ACTIVE' AND NOW() − S.last_activity_at ≥ 30 хв}`.
+2. Для кожного `Z[i]`: `Turns[j].status := 'FAILED'` для всіх j: `Turns[j].session_id = Z[i].id AND Turns[j].status = 'PROCESSING'`; `Sessions[Z[i].id] := (state := 'ABANDONED', end_reason := 'INACTIVITY', completed_at := NOW(), version := Z[i].version + 1)` за умови `version = Z[i].version`.
+3. Recap для ABANDONED не створюється.
+
+**SweepRecap** (період 60 с):
+
+1. `Y := {R : R.status ∈ {'RECAP_PENDING', 'RECAP_RUNNING'} AND NOW() − R.updated_at > 120 с}`.
+2. Для кожного `Y[i]`: `Enqueue(RecapJob, Y[i].session_id)`; ідентифікатор задачі = `session_id` (SRS-NFR-REL-03) виключає дублі.
+
+**P4. srs.md v1.1** (змінені рядки).
+
+| ID | Новий текст |
+| --- | --- |
+| SRS-FUN-02 | Система повинна відхиляти конфігурацію сценарію, що не відповідає JSON Schema, і записувати причину в журнал. Схема повинна вимагати: 0 ≤ T0 ≤ Tmax ≤ 100; 1 ≤ Δmax ≤ Tmax; 0 ≤ Tlow < Thigh ≤ Tmax; 1 ≤ nmin ≤ Nmax ≤ 30. |
+| SRS-FUN-07 | Система повинна валідувати відповідь LLM до її використання: `emotion` ∈ {neutral, calm, happy, surprised, anxious, sad, annoyed, angry}; `intensity` — ціле 1…5; `tension_delta` — ціле; `user_style` ∈ {assertive, aggressive, passive, empathetic}; `style_confidence` — число 0…1; `reply_text` — непорожній рядок. |
+| SRS-FUN-14 | Система повинна переводити сесію в COMPLETED, якщо T' ≥ Thigh (TENSION_HIGH), або T' ≤ Tlow і n ≥ nmin (TENSION_LOW), або n ≥ Nmax (TURN_LIMIT); параметри задаються сценарієм. |
+| SRS-FUN-17 | Система повинна допускати не більше одного ходу у стані PROCESSING на сесію (часткове UNIQUE у PostgreSQL) і відповідати 409 `turn_in_progress` на паралельний хід; хід у PROCESSING старший за 60 с повинен переводитися в FAILED. |
+| SRS-NFR-COST-02 | Квота ≤ 100 000 токенів на користувача за календарну добу UTC [уточнити]; за перевищення — 429 `quota_exceeded`; сигнал за 80 % місячного бюджету [уточнити суму]. |
+| SRS-NFR-PRIV-03 | Система повинна отримувати згоду на передачу тексту діалогу провайдеру LLM під час реєстрації та відхиляти хід без чинної згоди кодом 403 `consent_required`; передача — лише через API-режим провайдера без використання даних для навчання [потребує джерела: умови провайдера]. |
+
+**P5. `2_design.md`, підрозд. 2.2.1** — замінити «Послідовність обробки ходу»:
+
+1. RequestContextMiddleware → RateLimitMiddleware (429).
+2. JwtGuard; DTO-валідація (Lt ≥ 1 AND L ≤ 500).
+3. SessionService: сесія належить користувачу (404).
+4. IdempotencyGuard: пошук `turn_id`; DONE — повернути збережений результат; PROCESSING — 409; далі перевірки стану ACTIVE, згоди (403) і добової квоти (429).
+5. TurnRepository: запис `Turns[TID]` зі статусом PROCESSING (PK `turn_id` і частковий UNIQUE `(session_id)` серіалізують запити).
+6. PromptBuilder → LlmPort → ClaudeAdapter (REST / HTTPS, tool use): повтори, одна спроба за схемою, fallback.
+7. TensionCalculator і SessionStateMachine обчислюють напругу, стан і причину завершення.
+8. COMMIT: `Turns[TID]` → DONE, `Sessions[SID]` (оптимістичне блокування за `version`), `Recaps[SID]` → RECAP_PENDING за COMPLETED; після COMMIT — RecapQueueAdapter.
+9. Винятки обробляє GlobalErrorHandler.
+
+У таблиці компонентів: IdempotencyGuard — «пошук ходу, повторна видача результату, 409 для PROCESSING»; TurnRepository — «`turns` зі станами PROCESSING, DONE, FAILED; `llm_calls`».
+
+**Відповідність параметрів сценарію** (`openapi.yaml` ↔ алгоритми): `tension_max` = Tmax; `tension_delta_max` = Δmax; `tension_high_end` = Thigh; `tension_low_end` = Tlow; `min_turns_for_low_end` = nmin; `turn_limit` = Nmax; `tension_initial` = T0.
+
+### 4.5 Production Readiness Report (розділ 2.7 у `2_design.md`, після застосування P1–P5)
+
+| № | Критерій | Результат |
+| --- | --- | --- |
+| 1 | Типи й обмеження полів: API ↔ БД (uuid, timestamptz, smallint, enum, довжини) | Відповідає |
+| 2 | Кожна операція API має носій у БД (13 операцій → 8 таблиць) | Відповідає |
+| 3 | Кожне поле БД має джерело запису (`consents.withdrawn_at` — видалення акаунта; решта — алгоритми 1–3, службові задачі) | Відповідає |
+| 4 | Алгоритми оперують лише сутностями й атрибутами ERD та OpenAPI | Відповідає |
+| 5 | Коди помилок алгоритмів входять до каталогу `openapi.yaml` (додано 403 `consent_required`) | Відповідає |
+| 6 | Обмеження CHECK виконуються алгоритмами (`completed_at`, `end_reason`, `seq`, `status = 'DONE'`) | Відповідає |
+| 7 | Цикли обмежені: K = 2, 1 повтор за схемою, B = 30 с, Pstale = 60 с | Відповідає |
+| 8 | Вимоги SRS v1.1 → дані, API, алгоритми (матриця в розд. 2.8) | Відповідає |
+| 9 | Showstoppers | 0 |
+
+Залишкові ризики (не блокують реалізацію): (а) повторний запит із тим самим `turn_id` і іншим текстом повертає збережений результат без порівняння тексту; (б) паралельне оновлення refresh-токена розглядається як повторне використання; (в) відсутній абсолютний термін життя ланцюжка refresh-токенів; (г) JSON Schema для YAML-сценаріїв (SRS-FUN-02) потребує реалізації в Розділі 3; (д) ризики ADR-001 (arq, ліцензія Redis, одна VM).
+
+Висновок: специфікації даних, інтерфейсів і логіки узгоджені; Showstoppers відсутні; пакет готовий до передачі в Розділ 3 за умови застосування патчів P1–P5.
